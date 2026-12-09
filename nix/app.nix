@@ -23,9 +23,15 @@ pkgs.rustPlatform.buildRustPackage {
   # `nix run` should not pay a second release-mode test compile.
   doCheck = false;
 
-  # TLS is rustls (Cargo.lock has no openssl-sys): nothing native to
+  # TLS is rustls (Cargo.lock has no openssl-sys): no system library to
   # wire in, the closure stays lean.
   nativeBuildInputs = [ pkgs.installShellFiles ];
+
+  # The cargo setup hook's system-library defaults (e.g.
+  # AWS_LC_SYS_USE_SYSTEM=1) make aws-lc-sys, the rustls crypto backend,
+  # require a system AWS-LC and fail without one; leave them unset so it
+  # builds its bundled copy.
+  dontCargoUseSystemLibs = true;
 
   # Completion scripts come from the binary itself (`hi --completions`),
   # so they can never drift from the flags. Skipped when cross-compiling:
