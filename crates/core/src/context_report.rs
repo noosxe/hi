@@ -1,148 +1,6 @@
 //! The context report (AD-0047): the outgoing wire request bucketed
 //! by class, estimated in tokens, anchored to the provider's bill.
 
-#[cfg(test)]
-mod tests {
-    use super::{ContextClass, ContextInput, context_report};
-    use crate::message::{AssistantBlock, Message};
-    use crate::tool::ImageBlock;
-    use crate::tool::{Tool, ToolCall, ToolRegistry, ToolResult};
-    use std::sync::Arc;
-
-    struct Probe;
-    impl Tool for Probe {
-        fn name(&self) -> &str {
-            "probe"
-        }
-        fn description(&self) -> &str {
-            "a probe"
-        }
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}})
-        }
-        fn execute(&self, _arguments: &str) -> Result<String, String> {
-            Ok("ok".into())
-        }
-    }
-
-    fn sample_history() -> Vec<Message> {
-        vec![
-            Message::User("hello there".into()),
-            Message::assistant("hi"),
-            Message::ToolCall(ToolCall {
-                id: "call_1".into(),
-                name: "probe".into(),
-                arguments: "{\"x\":\"y\"}".into(),
-            }),
-            Message::ToolResult(ToolResult {
-                call_id: "call_1".into(),
-                name: "probe".into(),
-                content: "the result text".into(),
-                is_error: false,
-                images: vec![ImageBlock {
-                    data: "aGVsbG8=".into(),
-                    mime_type: "image/png".into(),
-                }],
-            }),
-        ]
-    }
-
-    fn sample_registry() -> ToolRegistry {
-        let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(Probe)).unwrap();
-        registry
-    }
-
-    fn sample_input<'a>(history: &'a [Message], tools: &'a ToolRegistry) -> ContextInput<'a> {
-        ContextInput {
-            system_prompt: Some("You are terse."),
-            tools,
-            history,
-        }
-    }
-
-    #[test]
-    fn the_report_buckets_the_wire_request_by_class() {
-        let history = sample_history();
-        let registry = sample_registry();
-        let report = context_report(sample_input(&history, &registry), None);
-        let tokens = |class: ContextClass| {
-            report
-                .classes
-                .iter()
-                .find(|(c, _)| *c == class)
-                .map(|(_, t)| *t)
-                .unwrap_or(0)
-        };
-        for class in [
-            ContextClass::SystemPrompt,
-            ContextClass::ToolSchemas,
-            ContextClass::User,
-            ContextClass::Assistant,
-            ContextClass::ToolCalls,
-            ContextClass::ToolResults,
-            ContextClass::Images,
-        ] {
-            assert!(tokens(class) > 0, "{class:?} must be counted");
-        }
-        let sum: u64 = report.classes.iter().map(|(_, t)| t).sum();
-        assert_eq!(report.raw_total, sum);
-    }
-
-    #[test]
-    fn the_report_anchors_to_the_providers_bill() {
-        let history = sample_history();
-        let registry = sample_registry();
-        let unscaled = context_report(sample_input(&history, &registry), None);
-        let anchor = unscaled.raw_total * 2;
-        let report = context_report(sample_input(&history, &registry), Some(anchor));
-        let sum: u64 = report.anchored().iter().map(|(_, t)| t).sum();
-        assert_eq!(sum, anchor, "anchored classes must sum to the bill exactly");
-    }
-
-    #[test]
-    fn transcript_notes_never_reach_the_report() {
-        let registry = sample_registry();
-        let mut history = sample_history();
-        let without = context_report(sample_input(&history, &registry), None).raw_total;
-        history.push(Message::Error("boom".into()));
-        history.push(Message::System("a note".into()));
-        let with = context_report(sample_input(&history, &registry), None).raw_total;
-        assert_eq!(with, without, "Error/System never reach the wire");
-    }
-
-    #[test]
-    fn reasoning_bills_as_its_own_class() {
-        let registry = sample_registry();
-        let history = vec![
-            Message::User("hello".into()),
-            Message::Assistant(vec![
-                AssistantBlock::Thinking {
-                    thinking: "pondering the question carefully".into(),
-                    signature: Some("reasoning_content".into()),
-                    redacted: false,
-                },
-                AssistantBlock::Text("answer".into()),
-            ]),
-        ];
-        let report = context_report(sample_input(&history, &registry), None);
-        let thinking = report
-            .classes
-            .iter()
-            .find(|(class, _)| *class == ContextClass::Thinking)
-            .expect("thinking row exists");
-        assert!(thinking.1 > 0, "reasoning carries real bytes");
-        let plain = context_report(sample_input(&sample_history(), &registry), None);
-        assert!(
-            !plain
-                .classes
-                .iter()
-                .any(|(class, _)| *class == ContextClass::Thinking),
-            "no reasoning, no row"
-        );
-    }
-}
-
 use crate::message::Message;
 use crate::openai::{WireMessage, wire_messages};
 use crate::tool::ToolRegistry;
@@ -325,5 +183,147 @@ pub fn context_report(input: ContextInput, prompt_tokens: Option<u64>) -> Contex
         classes: buckets,
         raw_total,
         prompt_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContextClass, ContextInput, context_report};
+    use crate::message::{AssistantBlock, Message};
+    use crate::tool::ImageBlock;
+    use crate::tool::{Tool, ToolCall, ToolRegistry, ToolResult};
+    use std::sync::Arc;
+
+    struct Probe;
+    impl Tool for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn description(&self) -> &str {
+            "a probe"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}})
+        }
+        fn execute(&self, _arguments: &str) -> Result<String, String> {
+            Ok("ok".into())
+        }
+    }
+
+    fn sample_history() -> Vec<Message> {
+        vec![
+            Message::User("hello there".into()),
+            Message::assistant("hi"),
+            Message::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "probe".into(),
+                arguments: "{\"x\":\"y\"}".into(),
+            }),
+            Message::ToolResult(ToolResult {
+                call_id: "call_1".into(),
+                name: "probe".into(),
+                content: "the result text".into(),
+                is_error: false,
+                images: vec![ImageBlock {
+                    data: "aGVsbG8=".into(),
+                    mime_type: "image/png".into(),
+                }],
+            }),
+        ]
+    }
+
+    fn sample_registry() -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Probe)).unwrap();
+        registry
+    }
+
+    fn sample_input<'a>(history: &'a [Message], tools: &'a ToolRegistry) -> ContextInput<'a> {
+        ContextInput {
+            system_prompt: Some("You are terse."),
+            tools,
+            history,
+        }
+    }
+
+    #[test]
+    fn the_report_buckets_the_wire_request_by_class() {
+        let history = sample_history();
+        let registry = sample_registry();
+        let report = context_report(sample_input(&history, &registry), None);
+        let tokens = |class: ContextClass| {
+            report
+                .classes
+                .iter()
+                .find(|(c, _)| *c == class)
+                .map(|(_, t)| *t)
+                .unwrap_or(0)
+        };
+        for class in [
+            ContextClass::SystemPrompt,
+            ContextClass::ToolSchemas,
+            ContextClass::User,
+            ContextClass::Assistant,
+            ContextClass::ToolCalls,
+            ContextClass::ToolResults,
+            ContextClass::Images,
+        ] {
+            assert!(tokens(class) > 0, "{class:?} must be counted");
+        }
+        let sum: u64 = report.classes.iter().map(|(_, t)| t).sum();
+        assert_eq!(report.raw_total, sum);
+    }
+
+    #[test]
+    fn the_report_anchors_to_the_providers_bill() {
+        let history = sample_history();
+        let registry = sample_registry();
+        let unscaled = context_report(sample_input(&history, &registry), None);
+        let anchor = unscaled.raw_total * 2;
+        let report = context_report(sample_input(&history, &registry), Some(anchor));
+        let sum: u64 = report.anchored().iter().map(|(_, t)| t).sum();
+        assert_eq!(sum, anchor, "anchored classes must sum to the bill exactly");
+    }
+
+    #[test]
+    fn transcript_notes_never_reach_the_report() {
+        let registry = sample_registry();
+        let mut history = sample_history();
+        let without = context_report(sample_input(&history, &registry), None).raw_total;
+        history.push(Message::Error("boom".into()));
+        history.push(Message::System("a note".into()));
+        let with = context_report(sample_input(&history, &registry), None).raw_total;
+        assert_eq!(with, without, "Error/System never reach the wire");
+    }
+
+    #[test]
+    fn reasoning_bills_as_its_own_class() {
+        let registry = sample_registry();
+        let history = vec![
+            Message::User("hello".into()),
+            Message::Assistant(vec![
+                AssistantBlock::Thinking {
+                    thinking: "pondering the question carefully".into(),
+                    signature: Some("reasoning_content".into()),
+                    redacted: false,
+                },
+                AssistantBlock::Text("answer".into()),
+            ]),
+        ];
+        let report = context_report(sample_input(&history, &registry), None);
+        let thinking = report
+            .classes
+            .iter()
+            .find(|(class, _)| *class == ContextClass::Thinking)
+            .expect("thinking row exists");
+        assert!(thinking.1 > 0, "reasoning carries real bytes");
+        let plain = context_report(sample_input(&sample_history(), &registry), None);
+        assert!(
+            !plain
+                .classes
+                .iter()
+                .any(|(class, _)| *class == ContextClass::Thinking),
+            "no reasoning, no row"
+        );
     }
 }
